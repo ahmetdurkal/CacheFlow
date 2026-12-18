@@ -1,0 +1,15 @@
+services:
+  cacheflow:
+    build: .
+    ports:
+      - "127.0.0.1:${CACHEFLOW_HOST_PORT:-6388}:6380"
+    volumes:
+      - cacheflow-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+
+volumes:
+  cacheflow-data:

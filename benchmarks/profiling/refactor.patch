@@ -1,0 +1,477 @@
+--- a/src/cacheflow/aof.py
++++ b/src/cacheflow/aof.py
+@@ -5,20 +5,40 @@
+ import os
+ import tempfile
+ from collections import OrderedDict
++from collections.abc import Iterator
+ from pathlib import Path
+-from typing import BinaryIO
++from typing import Protocol
+ 
++from .engine import CacheEngine, SnapshotRow
+ 
++
++class LogStream(Protocol):
++    """Operations shared by the original log and its temporary replacement."""
++
++    @property
++    def name(self) -> str | int: ...
++    def __iter__(self) -> Iterator[bytes]: ...
++    def fileno(self) -> int: ...
++    def tell(self) -> int: ...
++    def seek(self, offset: int, /) -> int: ...
++    def truncate(self, size: int, /) -> int: ...
++    def write(self, data: bytes, /) -> int | None: ...
++    def close(self) -> None: ...
++
++
+ class LogError(Exception):
+     pass
+ 
+ 
+-def replay(stream: BinaryIO):
+-    rows = OrderedDict()
++def replay(stream: LogStream) -> list[SnapshotRow]:
++    rows: OrderedDict[str, SnapshotRow] = OrderedDict()
+     for number, line in enumerate(stream, 1):
+         if not line.endswith(b"\n"):
+             # Never append another operation to the fragment of a crashed write.
+-            path = Path(stream.name)
++            name = stream.name
++            if not isinstance(name, str):
++                raise LogError("AOF dosya yolu eksik.")
++            path = Path(name)
+             with tempfile.NamedTemporaryFile(
+                 dir=path.parent, prefix=path.name + ".partial-", delete=False
+             ) as backup:
+@@ -32,7 +52,14 @@
+         try:
+             record = json.loads(line.decode("utf-8"))
+             match record:
+-                case ["v1", ("SET" | "SET_MANY_EVICTIONS") as op, str(key), str(value), end, removed]:
++                case [
++                    "v1",
++                    ("SET" | "SET_MANY_EVICTIONS") as op,
++                    str(key),
++                    str(value),
++                    end,
++                    removed,
++                ]:
+                     if end is not None and (
+                         type(end) not in (int, float) or not math.isfinite(end)
+                     ):
+@@ -62,9 +89,8 @@
+     return list(rows.values())
+ 
+ 
+-def encode(*operation) -> bytes:
+-    return (json.dumps(["v1", *operation], ensure_ascii=False,
+-                       allow_nan=False) + "\n").encode()
++def encode(*operation: object) -> bytes:
++    return (json.dumps(["v1", *operation], ensure_ascii=False, allow_nan=False) + "\n").encode()
+ 
+ 
+ class Journal:
+@@ -74,7 +100,7 @@
+         path.parent.mkdir(parents=True, exist_ok=True)
+         self.path = path
+         self.threshold = 1_048_576
+-        self.stream = path.open("a+b", buffering=0)
++        self.stream: LogStream = path.open("a+b", buffering=0)
+         self.failed = False
+         try:
+             fcntl.flock(self.stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+@@ -85,10 +111,10 @@
+             self.close()
+             raise
+ 
+-    def close(self):
++    def close(self) -> None:
+         self.stream.close()
+ 
+-    def append(self, *operation):
++    def append(self, *operation: object) -> None:
+         if self.failed:
+             raise OSError("AOF yazımı durdu. Günlüğü kontrol edip yeniden başlat.")
+         data = encode(*operation)
+@@ -110,7 +136,7 @@
+     def needs_rewrite(self) -> bool:
+         return not self.failed and self.size >= self.threshold
+ 
+-    def rewrite(self, engine):
++    def rewrite(self, engine: CacheEngine) -> dict[str, int]:
+         """Run synchronously on the server loop so no command can interleave."""
+         import fcntl
+ 
+@@ -120,8 +146,11 @@
+         rows = engine.snapshot()
+         old = self.stream
+         fresh = tempfile.NamedTemporaryFile(
+-            mode="a+b", buffering=0, dir=self.path.parent,
+-            prefix=self.path.name + ".rewrite-", delete=False,
++            mode="a+b",
++            buffering=0,
++            dir=self.path.parent,
++            prefix=self.path.name + ".rewrite-",
++            delete=False,
+         )
+         try:
+             # Lock the replacement inode before it is visible at the public path.
+--- a/src/cacheflow/client.py
++++ b/src/cacheflow/client.py
+@@ -2,13 +2,19 @@
+ 
+ import json
+ import socket
+-from typing import BinaryIO
++from typing import Protocol
+ 
+ from .server import HOST, MAX_LINE, PORT
+ from .ui import prompt
+ 
+ 
+-def request(stream: BinaryIO, command: str) -> object:
++class RequestStream(Protocol):
++    def write(self, data: bytes, /) -> int | None: ...
++    def flush(self) -> None: ...
++    def readline(self) -> bytes: ...
++
++
++def request(stream: RequestStream, command: str) -> object:
+     data = command.encode("utf-8")
+     if b"\n" in data or len(data) > MAX_LINE:
+         raise ValueError(f"Tek satırda en fazla {MAX_LINE} bayt gönderilebilir.")
+--- a/src/cacheflow/commands.py
++++ b/src/cacheflow/commands.py
+@@ -1,12 +1,14 @@
+ """Translate one line of terminal input into a storage operation."""
+ 
+-import shlex
+ import re
++import shlex
+ 
+ from .engine import CacheEngine
+ 
++type CommandResult = str | int | list[str] | dict[str, int] | None
+ 
+-def execute(engine: CacheEngine, line: str) -> str | int | list[str] | dict[str, int] | None:
++
++def execute(engine: CacheEngine, line: str) -> CommandResult:
+     try:
+         parts = shlex.split(line)
+     except ValueError as exc:
+@@ -15,7 +17,7 @@
+     return dispatch(engine, parts)
+ 
+ 
+-def dispatch(engine: CacheEngine, parts: list[str]) -> str | int | list[str] | dict[str, int] | None:
++def dispatch(engine: CacheEngine, parts: list[str]) -> CommandResult:
+     if not parts:
+         raise ValueError("Komut boş olamaz.")
+ 
+--- a/src/cacheflow/engine.py
++++ b/src/cacheflow/engine.py
+@@ -7,11 +7,13 @@
+ from collections.abc import Callable
+ from fnmatch import fnmatchcase
+ 
+-
+ DEFAULT_CAPACITY = 1024
+ DEFAULT_MAX_BYTES = 256 * 1024 * 1024
+ 
+ 
++type SnapshotRow = tuple[str, str, float | None]
++
++
+ def entry_size(key: str, value: str) -> int:
+     """UTF-8 payload size, excluding Python object overhead."""
+     return len(key.encode("utf-8")) + len(value.encode("utf-8"))
+@@ -19,7 +21,9 @@
+ 
+ class CacheEngine:
+     def __init__(
+-        self, clock: Callable[[], float] = time.monotonic, *,
++        self,
++        clock: Callable[[], float] = time.monotonic,
++        *,
+         capacity: int = DEFAULT_CAPACITY,
+         max_bytes: int = DEFAULT_MAX_BYTES,
+         wall_clock: Callable[[], float] = time.time,
+@@ -123,9 +127,7 @@
+         self.dirty = True
+ 
+     def set(self, key: str, value: str, seconds: int | None = None) -> None:
+-        if seconds is not None and (
+-            type(seconds) is not int or not 1 <= seconds <= 2_147_483_647
+-        ):
++        if seconds is not None and (type(seconds) is not int or not 1 <= seconds <= 2_147_483_647):
+             raise ValueError("EX süresi 1 ile 2147483647 arasında tam sayı olmalı.")
+         deadline = None if seconds is None else self._clock() + seconds
+         self._store(key, value, deadline)
+@@ -175,17 +177,20 @@
+         self._store(key, str(updated), self._deadlines.get(key))
+         return updated
+ 
+-    def snapshot(self) -> list[tuple[str, str, float | None]]:
++    def snapshot(self) -> list[SnapshotRow]:
+         """Convert process-local deadlines to Unix seconds for disk."""
+         self.purge_expired()
+         offset = self._wall_clock() - self._clock()
+         return [
+-            (key, value, round(self._deadlines[key] + offset, 5)
+-             if key in self._deadlines else None)
++            (
++                key,
++                value,
++                round(self._deadlines[key] + offset, 5) if key in self._deadlines else None,
++            )
+             for key, value in self._data.items()
+         ]
+ 
+-    def restore(self, rows: list[tuple[str, str, float | None]]) -> None:
++    def restore(self, rows: list[SnapshotRow]) -> None:
+         wall, now = self._wall_clock(), self._clock()
+         live = [(k, v, end) for k, v, end in rows if end is None or end > wall]
+         if len(live) > self._capacity:
+@@ -195,7 +200,5 @@
+             raise ValueError(f"{total} bayt gerekli. CACHEFLOW_MAX_BYTES değerini artır.")
+         self._used = total
+         self._data = OrderedDict((k, v) for k, v, _ in live)
+-        self._deadlines = {
+-            k: now + (end - wall) for k, _, end in live if end is not None
+-        }
++        self._deadlines = {k: now + (end - wall) for k, _, end in live if end is not None}
+         self.dirty = len(live) != len(rows)
+--- a/src/cacheflow/persistence.py
++++ b/src/cacheflow/persistence.py
+@@ -52,9 +52,7 @@
+     path.parent.mkdir(parents=True, exist_ok=True)
+     doc = {"version": 1, "entries": engine.snapshot()}
+     # Same directory keeps the rename on the same filesystem.
+-    stream = tempfile.NamedTemporaryFile(
+-        mode="w", encoding="utf-8", dir=path.parent, delete=False
+-    )
++    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+     temporary = Path(stream.name)
+     try:
+         with stream as out:
+--- a/src/cacheflow/resp.py
++++ b/src/cacheflow/resp.py
+@@ -18,8 +18,12 @@
+ 
+ def length(header: bytes, prefix: bytes) -> int:
+     digits = header[1:-2]
+-    if not (header.startswith(prefix) and header.endswith(CRLF)
+-            and len(digits) <= 8 and digits.isdigit()):
++    if not (
++        header.startswith(prefix)
++        and header.endswith(CRLF)
++        and len(digits) <= 8
++        and digits.isdigit()
++    ):
+         raise ProtocolError("invalid length header")
+     return int(digits)
+ 
+@@ -67,12 +71,25 @@
+         if args:
+             self.version = int(args[0])
+         header = b"%7\r\n" if self.version == 3 else b"*14\r\n"
+-        return b"".join([
+-            header, bulk("server"), bulk("cacheflow"), bulk("version"), bulk("0.10.0"),
+-            bulk("proto"), b":%d\r\n" % self.version, bulk("id"), b":%d\r\n" % self.id,
+-            bulk("mode"), bulk("standalone"), bulk("role"), bulk("master"),
+-            bulk("modules"), b"*0\r\n",
+-        ])
++        return b"".join(
++            [
++                header,
++                bulk("server"),
++                bulk("cacheflow"),
++                bulk("version"),
++                bulk("0.10.0"),
++                bulk("proto"),
++                b":%d\r\n" % self.version,
++                bulk("id"),
++                b":%d\r\n" % self.id,
++                bulk("mode"),
++                bulk("standalone"),
++                bulk("role"),
++                bulk("master"),
++                bulk("modules"),
++                b"*0\r\n",
++            ]
++        )
+ 
+     def reply(self, raw: list[bytes]) -> bytes:
+         try:
+@@ -102,7 +119,9 @@
+                 return b":%d\r\n" % result
+             if isinstance(result, list):
+                 return b"*%d\r\n" % len(result) + b"".join(map(bulk, result))
+-            return bulk(result)
++            if isinstance(result, str):
++                return bulk(result)
++            return error("unsupported reply type")
+         except UnicodeDecodeError:
+             return error("only UTF-8 strings are supported")
+         except ValueError as exc:
+--- a/src/cacheflow/server.py
++++ b/src/cacheflow/server.py
+@@ -5,42 +5,49 @@
+ import os
+ from pathlib import Path
+ 
++from .aof import Journal, LogError, replay
++from .commands import CommandResult, execute
++from .engine import DEFAULT_CAPACITY, DEFAULT_MAX_BYTES, CacheEngine
+ from .persistence import SnapshotError, load, save
++from .resp import Session, error, read_request
+ 
+-from .resp import Session, read_request, error
+-from .aof import Journal, LogError, replay
+-from .commands import execute
+-from .engine import CacheEngine, DEFAULT_CAPACITY, DEFAULT_MAX_BYTES
+-
+ HOST = "127.0.0.1"
+ PORT = int(os.environ.get("CACHEFLOW_PORT", "6380"))
+ MAX_LINE = 16_384
+ 
+ 
+-def answer(engine: CacheEngine, line: bytes, path: Path | None = None,
+-           journal: Journal | None = None) -> bytes:
++def execute_text(
++    engine: CacheEngine, command: str, path: Path | None = None, journal: Journal | None = None
++) -> CommandResult:
++    """Handle server-only commands and delegate ordinary operations."""
++    action = command.strip().upper()
++    if action in {"AOFINFO", "REWRITE"}:
++        if journal is None:
++            raise ValueError("Bu komut AOF sunucusu gerektirir.")
++        if action == "REWRITE":
++            return journal.rewrite(engine)
++        return {
++            "bytes": journal.size,
++            "keys": len(engine.keys()),
++            "auto_at_bytes": journal.threshold,
++        }
++    if action == "SAVE":
++        if engine.record:
++            raise ValueError("AOF açık. Değişiklikler zaten kaydediliyor.")
++        if path is None:
++            raise ValueError("Bu sunucuda kalıcılık kapalı.")
++        save(engine, path)
++        return "OK"
++    return execute(engine, command)
++
++
++def answer(
++    engine: CacheEngine, line: bytes, path: Path | None = None, journal: Journal | None = None
++) -> bytes:
+     """One UTF-8 command in, one newline-delimited JSON object out."""
+     try:
+         command = line.decode("utf-8")
+-        action = command.strip().upper()
+-        if action in {"AOFINFO", "REWRITE"}:
+-            if journal is None:
+-                raise ValueError("Bu komut AOF sunucusu gerektirir.")
+-            if action == "REWRITE":
+-                result = journal.rewrite(engine)
+-            else:
+-                result = {"bytes": journal.size, "keys": len(engine.keys()),
+-                          "auto_at_bytes": journal.threshold}
+-        elif action == "SAVE":
+-            if engine.record:
+-                raise ValueError("AOF açık. Değişiklikler zaten kaydediliyor.")
+-            if path is None:
+-                raise ValueError("Bu sunucuda kalıcılık kapalı.")
+-            save(engine, path)
+-            result = "OK"
+-        else:
+-            result = execute(engine, command)
+-        reply = {"result": result}
++        reply: dict[str, object] = {"result": execute_text(engine, command, path, journal)}
+     except OSError as exc:
+         reply = {"error": f"Kayıt başarısız: {exc.strerror or str(exc)}"}
+     except UnicodeDecodeError:
+@@ -76,8 +83,11 @@
+             except asyncio.IncompleteReadError:
+                 break
+             except ValueError:
+-                writer.write(error("invalid RESP frame") if mode == "resp"
+-                             else b'{"error":"Komut 16384 bayti asamaz."}\n')
++                writer.write(
++                    error("invalid RESP frame")
++                    if mode == "resp"
++                    else b'{"error":"Komut 16384 bayti asamaz."}\n'
++                )
+                 await writer.drain()
+                 break
+             writer.write(reply)
+@@ -94,9 +104,12 @@
+ 
+ 
+ async def start_server(
+-    port: int = PORT, *, capacity: int = DEFAULT_CAPACITY,
++    port: int = PORT,
++    *,
++    capacity: int = DEFAULT_CAPACITY,
+     max_bytes: int = DEFAULT_MAX_BYTES,
+-    engine: CacheEngine | None = None, path: Path | None = None,
++    engine: CacheEngine | None = None,
++    path: Path | None = None,
+     journal: Journal | None = None,
+ ) -> asyncio.Server:
+     if engine is None:
+@@ -162,11 +175,15 @@
+             journal.close()
+ 
+ 
+-async def run_server(engine, capacity, path, journal):
++async def run_server(
++    engine: CacheEngine, capacity: int, path: Path | None, journal: Journal | None
++) -> None:
+     server = await start_server(engine=engine, path=path, journal=journal)
+     async with server:
+         bind = server.sockets[0].getsockname()[0]
+-        print(f"CacheFlow 0.10 · Sunucu hazır · {bind}:{PORT} · LRU {capacity} kayıt · {engine.max_bytes} bayt")
++        print(
++            f"CacheFlow 0.10 · Sunucu hazır · {bind}:{PORT} · LRU {capacity} kayıt · {engine.max_bytes} bayt"
++        )
+         if journal:
+             print(f"AOF · {journal.path} · {len(engine.keys())} kayıt")
+             print("Her değişiklik otomatik kaydedilir. Ctrl+C ile kapat.")
+@@ -193,7 +210,9 @@
+     except KeyboardInterrupt:
+         print("\nSunucu kapandı.")
+     except ValueError as exc:
+-        raise SystemExit("CACHEFLOW_CAPACITY ve CACHEFLOW_MAX_BYTES pozitif tam sayı olmalı.") from exc
++        raise SystemExit(
++            "CACHEFLOW_CAPACITY ve CACHEFLOW_MAX_BYTES pozitif tam sayı olmalı."
++        ) from exc
+     except OSError as exc:
+         raise SystemExit(f"Sunucu açılamadı · {HOST}:{PORT} · {exc}") from exc
+ 
+--- a/src/cacheflow/ui.py
++++ b/src/cacheflow/ui.py
+@@ -1,5 +1,4 @@
+ import json
+-
+ from collections.abc import Callable
+ 
+ HELP = """PING                  Komut testi
+@@ -22,7 +21,7 @@
+ 
+ 
+ def prompt(send: Callable[[str], object]) -> None:
+-    print('Başlangıç için SET A 123 yaz. Komut listesi için HELP.')
++    print("Başlangıç için SET A 123 yaz. Komut listesi için HELP.")
+     while True:
+         try:
+             line = input("cacheflow> ").strip()
+@@ -47,5 +46,3 @@
+             print(result)
+         else:
+             print(json.dumps(result, ensure_ascii=False))
+-
+-

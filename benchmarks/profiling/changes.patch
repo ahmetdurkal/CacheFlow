@@ -1,0 +1,49 @@
+--- a/src/cacheflow/engine.py
++++ b/src/cacheflow/engine.py
+@@ -80,18 +80,20 @@
+         if size > self.max_bytes:
+             raise ValueError(f"Kayıt {size} bayt. Sınır {self.max_bytes} bayt.")
+ 
+-        def projected_bytes() -> int:
+-            old = entry_size(key, self._data[key]) if key in self._data else 0
+-            return self._used - old + size
++        old = self._data.get(key)
++        total = self._used + size
++        if old is not None:
++            total -= entry_size(key, old)
++        count = len(self._data) + int(old is None)
++        if total > self.max_bytes or count > self._capacity:
++            # Only expiration can invalidate the projection before eviction.
++            if self.purge_expired():
++                total = self._used + size
++                if key in self._data:
++                    total -= entry_size(key, self._data[key])
++                count = len(self._data) + int(key not in self._data)
+ 
+-        if projected_bytes() > self.max_bytes or (
+-            key not in self._data and len(self._data) >= self._capacity
+-        ):
+-            self.purge_expired()
+-
+         # Plan first: a rejected journal write must not evict live entries.
+-        total = projected_bytes()
+-        count = len(self._data) + int(key not in self._data)
+         victims: list[str] = []
+         if total > self.max_bytes or count > self._capacity:
+             for candidate, previous in self._data.items():
+--- a/src/cacheflow/resp.py
++++ b/src/cacheflow/resp.py
+@@ -36,9 +36,11 @@
+             raise ProtocolError("request too large")
+         remaining -= size
+         # The payload may itself contain CRLF.
+-        args.append(await reader.readexactly(size))
+-        if await reader.readexactly(2) != CRLF:
++        # One buffered read per argument, including its two delimiter bytes.
++        frame = await reader.readexactly(size + 2)
++        if not frame.endswith(CRLF):
+             raise ProtocolError("missing CRLF")
++        args.append(frame[:-2])
+     return args
+ 
+ 

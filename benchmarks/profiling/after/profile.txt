@@ -1,0 +1,60 @@
+         3720006 function calls in 0.610 seconds
+
+   Ordered by: internal time
+   List reduced from 39 to 20 due to restriction <20>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+   140000    0.101    0.000    0.148    0.000 streams.py:574(readuntil)
+    40000    0.068    0.000    0.365    0.000 resp.py:27(read_request)
+   140000    0.058    0.000    0.089    0.000 resp.py:19(length)
+   100000    0.047    0.000    0.061    0.000 streams.py:739(readexactly)
+  1200000    0.046    0.000    0.046    0.000 {built-in method builtins.len}
+   140000    0.034    0.000    0.187    0.000 streams.py:543(readline)
+        1    0.032    0.032    0.610    0.610 profile_cache.py:15(workload)
+    40000    0.031    0.000    0.136    0.000 resp.py:77(reply)
+    20000    0.016    0.000    0.045    0.000 engine.py:78(_store)
+    60000    0.016    0.000    0.023    0.000 resp.py:47(bulk)
+   240000    0.016    0.000    0.016    0.000 {method 'endswith' of 'bytes' objects}
+    40000    0.015    0.000    0.082    0.000 commands.py:18(dispatch)
+    40000    0.013    0.000    0.022    0.000 engine.py:15(entry_size)
+   140000    0.011    0.000    0.011    0.000 {method 'encode' of 'str' objects}
+   140000    0.011    0.000    0.011    0.000 {method 'find' of 'bytearray' objects}
+   240000    0.011    0.000    0.011    0.000 streams.py:480(_maybe_resume_transport)
+   180000    0.010    0.000    0.010    0.000 {built-in method builtins.isinstance}
+   140000    0.009    0.000    0.009    0.000 {method 'startswith' of 'bytes' objects}
+   100000    0.009    0.000    0.009    0.000 {method 'decode' of 'bytes' objects}
+    20000    0.009    0.000    0.016    0.000 engine.py:133(get)
+
+
+         3720006 function calls in 0.610 seconds
+
+   Ordered by: cumulative time
+   List reduced from 39 to 17 due to restriction <'(engine|resp|commands|streams)\\.py'>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+    40000    0.068    0.000    0.365    0.000 resp.py:27(read_request)
+   140000    0.034    0.000    0.187    0.000 streams.py:543(readline)
+   140000    0.101    0.000    0.148    0.000 streams.py:574(readuntil)
+    40000    0.031    0.000    0.136    0.000 resp.py:77(reply)
+   140000    0.058    0.000    0.089    0.000 resp.py:19(length)
+    40000    0.015    0.000    0.082    0.000 commands.py:18(dispatch)
+   100000    0.047    0.000    0.061    0.000 streams.py:739(readexactly)
+    20000    0.004    0.000    0.049    0.000 engine.py:125(set)
+    20000    0.016    0.000    0.045    0.000 engine.py:78(_store)
+    60000    0.016    0.000    0.023    0.000 resp.py:47(bulk)
+    40000    0.013    0.000    0.022    0.000 engine.py:15(entry_size)
+    20000    0.009    0.000    0.016    0.000 engine.py:133(get)
+   240000    0.011    0.000    0.011    0.000 streams.py:480(_maybe_resume_transport)
+    20000    0.005    0.000    0.008    0.000 streams.py:493(feed_data)
+    20000    0.003    0.000    0.004    0.000 engine.py:57(_expire_if_due)
+    20000    0.001    0.000    0.001    0.000 streams.py:468(_wakeup_waiter)
+        1    0.000    0.000    0.000    0.000 streams.py:416(__init__)
+
+
+traced bytes: initial=237484 final=237548 peak=239836
+resp.py 79 161056 2001
+engine.py 121 74472 1003
+profile_cache.py 40 640 2
+tracemalloc.py 551 184 2
+profile_cache.py 45 176 4
+resp.py 59 128 1

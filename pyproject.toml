@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cacheflow-local"
+version = "0.10.0"
+description = "An educational in-memory key-value engine"
+requires-python = ">=3.12"
+
+[project.optional-dependencies]
+test = ["pytest>=8", "redis>=5,<9"]
+quality = ["pytest-cov>=6", "ruff>=0.11", "mypy>=1.15"]
+
+[project.scripts]
+cacheflow = "cacheflow.__main__:main"
+cacheflow-server = "cacheflow.server:main"
+cacheflow-cli = "cacheflow.client:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src/cacheflow"]
